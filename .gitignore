@@ -18,3 +18,7 @@ csharp-api/test/Test/bin
 csharp-api/test/Test/obj
 csharp-api/build/
 
+
+# Generated managed regression build output
+csharp-api/REFCoreDeps/tests/bin/
+csharp-api/REFCoreDeps/tests/obj/
