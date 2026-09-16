@@ -162,6 +162,10 @@ set(REFCoreDeps_SOURCES
 	"REFCoreDeps/GarbageCollectionDisplay.cs"
 	"REFCoreDeps/HashHelper.cs"
 	"REFCoreDeps/PipeServer.cs"
+	"REFCoreDeps/tests/Program.cs"
+	"REFCoreDeps/tests/obj/Debug/net10.0/.NETCoreApp,Version=v10.0.AssemblyAttributes.cs"
+	"REFCoreDeps/tests/obj/Debug/net10.0/CompilerRegression.AssemblyInfo.cs"
+	"REFCoreDeps/tests/obj/Debug/net10.0/CompilerRegression.GlobalUsings.g.cs"
 	cmake.toml
 )
 
@@ -591,7 +595,7 @@ endif()
 # Target: CSharpAPITestRE9
 if(REFRAMEWORK_REF_ASSEMBLIES_EXIST_RE9) # build-csharp-test-re9
 	set(CSharpAPITestRE9_SOURCES
-		"test/Test/TestRE9.cs"
+		"test/Test/ZombieSpawner.cs"
 		cmake.toml
 	)
 

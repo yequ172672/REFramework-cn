@@ -1442,6 +1442,8 @@ if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 		"src/REFramework.cpp"
 		"src/REFramework.hpp"
 		"src/Tool.hpp"
+		"src/WardrobeAdapterBridge.cpp"
+		"src/WardrobeAdapterBridge.hpp"
 		"src/WardrobeIcons.cpp"
 		"src/WardrobeIcons.hpp"
 		"src/WindowFilter.cpp"

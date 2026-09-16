@@ -15,6 +15,8 @@
 | `src/REFramework.hpp` | Framework state including independent-window capture lifetime |
 | `src/WardrobeIcons.cpp` | Private PNG/JPEG decoder and render-thread ImGui atlas icon handles |
 | `src/WardrobeIcons.hpp` | Deferred-release collection and atlas-reset hooks |
+| `src/WardrobeAdapterBridge.cpp` | Synchronized managed snapshot callback ownership and bounded UTF-8 transfer for dedicated Lua adapters |
+| `src/WardrobeAdapterBridge.hpp` | Private callback ABI and read-only snapshot contract |
 | `CMakePresets.json` | Existing Visual Studio configurations |
 
 ## Dependencies
@@ -23,6 +25,8 @@
 - Wardrobe icons compile the existing bundled stb_image PNG/JPEG decoder; no new package or game texture loader dependency. CMake/cmkr's src glob includes the new module after regeneration.
 
 ## For AI Agents
+- Dedicated adapter bridge exposes `owots_appearance_lab.get_scarlet_adapter_snapshot()` in Lua. It returns a JSON string and defaults to ready=false without a registered owner. Unregister waits for in-flight callbacks; managed delegates remain rooted until it returns. Reentrant reads fail closed. Do not add model/equipment mutation to this bridge.
+- `owots_appearance_lab.get_adapter_snapshot()` is the generic alias of the same read-only contract, usable by independent adapters such as 2B. Both aliases require the uninstalled companion runtime candidate.
 - User authorized changes/build/install for OWOTS. Native DLL replacement requires the game to be closed; preserve the installed DLL before replacement.
 - Independent ImGui windows must not force the REF main menu open. Input handling must cover window messages, DirectInput, cursor unlock and restoration when capture ends, while respecting Input Passthrough.
 - `m_external_ui_active` follows ImGui capture while the main menu is hidden. Current changes are a candidate, not live input acceptance. Test close, focus loss, text entry, gamepad and plugin unload before claiming completeness.
