@@ -1949,7 +1949,9 @@ void REFramework::draw_ui() {
 
     auto& io = ImGui::GetIO();
 
-    if (io.WantCaptureKeyboard) {
+    // The cursor is visible and the menu owns the mouse while open. Gate on mouse
+    // capture as well, otherwise DirectInput mouse-look keeps rotating the camera.
+    if (io.WantCaptureMouse || io.WantCaptureKeyboard || io.WantTextInput) {
         m_dinput_hook->ignore_input();
     } else {
         m_dinput_hook->acknowledge_input();

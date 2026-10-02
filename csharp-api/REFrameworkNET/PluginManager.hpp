@@ -42,7 +42,14 @@ internal:
     static bool LoadPlugins_FromSourceCode(uintptr_t param_raw, System::Collections::Generic::List<System::Reflection::Assembly^>^ deps);
     static bool LoadPlugins_FromDLLs(uintptr_t param_raw, System::Collections::Generic::List<System::Reflection::Assembly^>^ deps);
     static bool TriggerPluginLoad(PluginState^ state);
-    static void UnloadPlugins();
+    static bool CheckAssemblyCanUnload(System::Reflection::Assembly^ assembly, System::String^% reason);
+    static bool CanUnloadPlugin(PluginState^ state);
+    static bool CanUnloadPlugins();
+    [System::Runtime::CompilerServices::MethodImpl(System::Runtime::CompilerServices::MethodImplOptions::NoInlining)]
+    static bool InvokePluginExitPoints(PluginState^ state);
+    [System::Runtime::CompilerServices::MethodImpl(System::Runtime::CompilerServices::MethodImplOptions::NoInlining)]
+    static bool UnloadPluginState(PluginState^ state);
+    static bool UnloadPlugins();
 
     // This one is outside of a window context
     static void ImGuiCallback(::REFImGuiFrameCbData* data);

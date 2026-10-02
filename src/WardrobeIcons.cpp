@@ -13,6 +13,9 @@
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
+// Common authoring formats so MOD packages can ship icons without converting to PNG.
+#define STBI_ONLY_BMP
+#define STBI_ONLY_TGA
 #define STBI_NO_STDIO
 #include "../dependencies/imguizmo/example/stb_image.h"
 
