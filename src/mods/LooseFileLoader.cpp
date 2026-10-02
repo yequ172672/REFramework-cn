@@ -8,6 +8,7 @@
 #include <spdlog/sinks/basic_file_sink.h>
 
 #include "LooseFileLoader.hpp"
+#include "YequModOverlay.hpp"
 
 LooseFileLoader* g_loose_file_loader{nullptr};
 
@@ -326,6 +327,10 @@ void LooseFileLoader::hook() {
 static thread_local std::chrono::steady_clock::time_point g_last_time_logged_safe_exists{};
 
 bool safe_exists(const wchar_t* path) try {
+    // Keep the engine's logical natives hash; the read hooks use this same index.
+    if (const auto physical = yequ::overlay::resolve(path); physical) {
+        return std::filesystem::exists(*physical);
+    }
     return std::filesystem::exists(path);
 } catch (const std::filesystem::filesystem_error& e) {
     if (std::chrono::steady_clock::now() - g_last_time_logged_safe_exists > std::chrono::seconds(1)) {

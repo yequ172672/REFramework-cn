@@ -39,6 +39,7 @@ extern "C" {
 #include "Mods.hpp"
 #include "mods/FaultyFileDetector.hpp"
 #include "mods/LooseFileLoader.hpp"
+#include "mods/YequModOverlay.hpp"
 #include "mods/LooseTextureLoader.hpp"
 #include "mods/PluginLoader.hpp"
 #include "mods/VR.hpp"
@@ -487,6 +488,12 @@ REFramework::REFramework(HMODULE reframework_module)
         if (!g_success_made_ldr_notification) {
             utility::spoof_module_paths_in_exe_dir();
         }
+    }
+
+    // Publish the immutable manager mapping before texture/resource initialization.
+    // This constructor runs on the framework worker, outside the loader lock.
+    if (const auto executable = utility::get_module_pathw(utility::get_executable()); executable) {
+        yequ::overlay::initialize(fs::path(*executable).parent_path());
     }
 
     LooseTextureLoader::get().early_initialize();

@@ -1491,6 +1491,8 @@ if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 		"src/mods/ScriptRunner.hpp"
 		"src/mods/VR.cpp"
 		"src/mods/VR.hpp"
+		"src/mods/YequModOverlay.cpp"
+		"src/mods/YequModOverlay.hpp"
 		"src/mods/bindings/FS.cpp"
 		"src/mods/bindings/FS.hpp"
 		"src/mods/bindings/ImGui.cpp"

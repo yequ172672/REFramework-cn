@@ -6,7 +6,7 @@
 | `src` | Native framework, rendering and input routing |
 | `csharp-api` | Managed runtime, generated bindings and source plugin compiler |
 | `build` | Existing local build output; do not commit binaries |
-| `dev` | Existing development tools and standalone icon lifecycle regression project |
+| `dev` | Development tools and standalone icon/Yequ overlay regression projects |
 
 ## Key Files
 | File | Purpose |
@@ -19,6 +19,8 @@
 | `src/WardrobeAdapterBridge.hpp` | Private callback ABI and read-only snapshot contract |
 | `csharp-api/REFrameworkNET/PluginManager.cpp` | Managed plugin lifecycle, unload preflight and guarded source/DLL reload |
 | `csharp-api/REFrameworkNET/PluginManager.hpp` | Plugin lifecycle and unload guard declarations |
+| `src/mods/YequModOverlay.cpp` | Immutable private MOD index, payload validation and owned Win32/NT read hooks |
+| `dev/yequ-overlay-tests/README.md` | Native overlay fixture gate and runtime integration boundary |
 | `CMakePresets.json` | Existing Visual Studio configurations |
 
 ## Dependencies
@@ -27,6 +29,7 @@
 - Wardrobe icons compile the existing bundled stb_image PNG/JPEG decoder; no new package or game texture loader dependency. CMake/cmkr's src glob includes the new module after regeneration.
 
 ## For AI Agents
+- Before changing private MOD lookup, early initialization or PAK integration, read [overlay integration and tests](dev/yequ-overlay-tests/README.md). The manager owns publication; this runtime owns read-only resolution. Preserve its protocol exports and existing framework hooks. Game files and tested builds remain stable during user acceptance.
 - Dedicated adapter bridge exposes `owots_appearance_lab.get_scarlet_adapter_snapshot()` in Lua. It returns a JSON string and defaults to ready=false without a registered owner. Unregister waits for in-flight callbacks; managed delegates remain rooted until it returns. Reentrant reads fail closed. Do not add model/equipment mutation to this bridge.
 - `owots_appearance_lab.get_adapter_snapshot()` is the generic alias of the same read-only contract, usable by independent adapters such as 2B. Both aliases require the uninstalled companion runtime candidate.
 - User authorized changes/build/install for OWOTS. Native DLL replacement requires the game to be closed; preserve the installed DLL before replacement.

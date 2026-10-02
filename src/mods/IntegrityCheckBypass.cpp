@@ -26,6 +26,7 @@
 #include "Hooks.hpp"
 
 #include "IntegrityCheckBypass.hpp"
+#include "YequModOverlay.hpp"
 #include "DisasmUtils.hpp"
 
 struct IntegrityCheckPattern {
@@ -884,28 +885,27 @@ void* IntegrityCheckBypass::pak_load_patch_load_function(uintptr_t* pak_slots, c
     for (auto str : IntegrityCheckBypass::get_shared_instance()->m_custom_pak_in_directory_paths) {
     //for (auto str : std::array<std::wstring, 2>{L"re_chunk_001.pak", L"re_chunk_002.pak"}) {
         //auto fake_pak = VirtualAlloc(nullptr, s_pristine_pak_struct.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        const auto mod_filename = std::filesystem::path(str).filename().wstring();
+        // Private archives retain their original filename. Only their validated
+        // manifest mount participates in the engine's family/patch-slot routing.
+        const auto private_mount = yequ::overlay::pak_mount_for_path(str);
+        if (yequ::overlay::is_private_pak_path(str) && !private_mount) {
+            spdlog::error("[YequModOverlay]: private PAK validation failed, skipping {}", utility::narrow(str));
+            continue;
+        }
+        const auto mod_filename = private_mount.value_or(std::filesystem::path(str).filename().wstring());
         const auto patch_marker = mod_filename.rfind(L".patch_");
 
         int patch_index = 0;
         bool explicit_target = false;
 
-        if (patch_marker != std::wstring::npos && mod_filename.compare(0, patch_marker, base_path) == 0) {
-            int parsed_patch_num = 0;
-            size_t digit_pos = patch_marker + 7; // past ".patch_"
-            const size_t first_digit = digit_pos;
-
-            while (digit_pos < mod_filename.size() && iswdigit(mod_filename[digit_pos])) {
-                parsed_patch_num = parsed_patch_num * 10 + (mod_filename[digit_pos] - L'0');
-                ++digit_pos;
-            }
-
-            if (digit_pos != first_digit) {
-                patch_index = parsed_patch_num;
-                explicit_target = true;
-            }
+        if (patch_marker != std::wstring::npos) {
+            // A named mount must never fall through to automatic sub-archive
+            // assignment when another family's loader invokes this callback.
+            const auto named_slot = yequ::overlay::named_pak_patch_slot(mod_filename, base_path);
+            if (!named_slot) continue;
+            patch_index = *named_slot;
+            explicit_target = true;
         }
-
         if (!explicit_target) {
             static constexpr std::wstring_view AUTO_ASSIGN_FAMILY_SUFFIX = L".sub_000.pak";
 
@@ -915,6 +915,12 @@ void* IntegrityCheckBypass::pak_load_patch_load_function(uintptr_t* pak_slots, c
 
             patch_index = next_free_patch_index++;
             did_auto_assign = true;
+        }
+
+        // Every family has 32 slots; zero is its base archive, never a MOD slot.
+        if (patch_index <= 0 || patch_index >= 32) {
+            spdlog::error("[IntegrityCheckBypass]: invalid patch slot for '{}', skipping.", utility::narrow(mod_filename));
+            continue;
         }
 
         // Never overwrite an occupied slot: that pointer is a pak the engine loaded, and clobbering
@@ -936,6 +942,10 @@ void* IntegrityCheckBypass::pak_load_patch_load_function(uintptr_t* pak_slots, c
             spdlog::warn("[IntegrityCheckBypass]: Attempting to allocate using VirtualAlloc, as sdk::memory::allocate failed.");
             fake_pak = VirtualAlloc(nullptr, 0x300, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             use_virtual_alloc = true;
+        }
+        if (fake_pak == nullptr) {
+            spdlog::error("[IntegrityCheckBypass]: cannot allocate private archive slot, skipping.");
+            continue;
         }
         memcpy(fake_pak, s_pristine_pak_struct.data(), s_pristine_pak_struct.size()); // Struct is pristine post-ctor. Removes need to know ctor addr.
 
@@ -2702,19 +2712,25 @@ int IntegrityCheckBypass::cache_and_count_custom_pak_in_directory() {
     auto exe_dir = std::filesystem::path(*exe_path).parent_path();
     auto pak_dir_fs_path = exe_dir / CUSTOM_PAK_DIRECTORY_PATH;
 
-    if (!std::filesystem::exists(pak_dir_fs_path)) {
-        spdlog::warn("[IntegrityCheckBypass]: Custom pak directory does not exist at path: {}", utility::narrow(pak_dir_fs_path.wstring()));
-        return 0;
-    }
-
-    // Iterate through the directory (recursively), and cache paths of all .pak files
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(pak_dir_fs_path)) {
-        if (entry.is_regular_file() && entry.path().extension() == PAK_EXTENSION_NAME) {
-            m_custom_pak_in_directory_paths.push_back(entry.path());
-            spdlog::info("[IntegrityCheckBypass]: Cached custom pak with name: {} at path: {}", entry.path().filename().string(), utility::narrow(entry.path().wstring()));
+    if (std::filesystem::exists(pak_dir_fs_path)) {
+        // Existing unmanaged pak_mods remain compatible with the framework.
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(pak_dir_fs_path)) {
+            if (entry.is_regular_file() && entry.path().extension() == PAK_EXTENSION_NAME) {
+                m_custom_pak_in_directory_paths.push_back(entry.path());
+                spdlog::info("[IntegrityCheckBypass]: Cached custom pak with name: {} at path: {}", entry.path().filename().string(), utility::narrow(entry.path().wstring()));
+            }
         }
     }
 
+    // Only the applied manifest contributes private PAKs. Do not enumerate the
+    // library: it also contains disabled MODs and lower-priority resource copies.
+    for (const auto& pak : yequ::overlay::private_paks()) {
+        const auto path = pak.path.wstring();
+        if (std::find(m_custom_pak_in_directory_paths.begin(), m_custom_pak_in_directory_paths.end(), path) == m_custom_pak_in_directory_paths.end()) {
+            m_custom_pak_in_directory_paths.push_back(path);
+            spdlog::info("[YequModOverlay]: private PAK {} -> {}", utility::narrow(pak.mount), utility::narrow(path));
+        }
+    }
     spdlog::info("[IntegrityCheckBypass]: Finished caching custom pak paths. Total count: {}", m_custom_pak_in_directory_paths.size());
     return static_cast<int>(m_custom_pak_in_directory_paths.size());
 #endif
