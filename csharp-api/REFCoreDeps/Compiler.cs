@@ -75,39 +75,9 @@ namespace REFrameworkNET
 
         public static List<PortableExecutableReference> GenerateExhaustiveMetadataReferences(Assembly executingAssembly, List<Assembly> deps) {
             string assemblyPath = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
-            string[] dlls = [];
-
-            System.Console.WriteLine("assemblyPath: " + assemblyPath);
-
-            string targetFramework = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription.Split(' ')[1].TrimStart('v');
-            System.Console.WriteLine("targetFramework: " + targetFramework);
-
-            // Extract only the major + minor out
-            string moniker = string.Concat("net", targetFramework.AsSpan(0, targetFramework.LastIndexOf('.')));
-            System.Console.WriteLine("moniker: " + moniker);
-
-            // Go backwards from assemblyPath to construct the baseRefDir path
-            string dotnetDirectory = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(assemblyPath)))); // least hacky code am i right
-            string baseRefDir = Path.Combine(dotnetDirectory, "packs", "Microsoft.NETCore.App.Ref");
-
-            if (Directory.Exists(baseRefDir)) {
-                var refFolder = Path.Combine(baseRefDir, targetFramework, "ref", moniker);
-
-                System.Console.WriteLine("Looking for reference assemblies in " + refFolder);
-
-                if (Directory.Exists(refFolder)) {
-                    System.Console.WriteLine("Found reference assemblies in " + refFolder);
-                    dlls = Directory.GetFiles(refFolder, "*.dll");
-                }
-            } else {
-                Console.WriteLine("No reference assemblies found in " + baseRefDir);
-            }
-            
-            if (dlls.Length == 0) {
-                Console.WriteLine("No reference assemblies found in " + baseRefDir + ". Falling back to implementation assemblies in " + assemblyPath);
-
-                dlls = Directory.GetFiles(assemblyPath, "*.dll");
-            }
+            // Generated game proxy enums reference the running CoreLib directly.
+            // Use one coherent runtime metadata set even when an SDK ref pack exists.
+            string[] dlls = Directory.GetFiles(assemblyPath, "*.dll");
 
             var referencesStr = new System.Collections.Generic.SortedSet<string>
             {

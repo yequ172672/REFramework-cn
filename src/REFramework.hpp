@@ -215,6 +215,7 @@ private:
     std::atomic<bool> m_wants_save_imgui_config{false};
     bool m_draw_ui{true};
     bool m_last_draw_ui{m_draw_ui};
+    bool m_external_ui_active{false};
     bool m_is_ui_focused{false};
     bool m_cursor_state{false};
     bool m_cursor_state_changed{true};

@@ -536,25 +536,27 @@ namespace REFrameworkNET {
             s_wants_reload = false;
             s_wants_reload_automatic = false;
 
-            PluginManager::UnloadPlugins();
+            if (PluginManager::UnloadPlugins()) {
+                try {
+                    PluginManager::LoadPlugins_FromSourceCode(0, s_dependencies);
+                } catch (System::Exception^ e) {
+                    REFrameworkNET::API::LogError("Failed to reload plugins: " + e->Message);
 
-            try {
-                PluginManager::LoadPlugins_FromSourceCode(0, s_dependencies);
-            } catch (System::Exception^ e) {
-                REFrameworkNET::API::LogError("Failed to reload plugins: " + e->Message);
-
-                auto ex = e;
-                while (ex != nullptr) {
-                    REFrameworkNET::API::LogError(ex->StackTrace);
-                    ex = ex->InnerException;
+                    auto ex = e;
+                    while (ex != nullptr) {
+                        REFrameworkNET::API::LogError(ex->StackTrace);
+                        ex = ex->InnerException;
+                    }
+                } catch (const std::exception& e) {
+                    REFrameworkNET::API::LogError("Failed to reload plugins: " + gcnew System::String(e.what()));
+                } catch (...) {
+                    REFrameworkNET::API::LogError("Failed to reload plugins: Unknown exception caught");
                 }
-            } catch (const std::exception& e) {
-                REFrameworkNET::API::LogError("Failed to reload plugins: " + gcnew System::String(e.what()));
-            } catch (...) {
-                REFrameworkNET::API::LogError("Failed to reload plugins: Unknown exception caught");
-            }
 
-            PluginManager::LoadPlugins_FromDLLs(0, s_dependencies);
+                PluginManager::LoadPlugins_FromDLLs(0, s_dependencies);
+            } else {
+                REFrameworkNET::API::LogWarning("Plugin reload canceled because one or more plugins are not ready to unload");
+            }
         }
 
         SetupFileWatcher();
@@ -721,49 +723,283 @@ namespace REFrameworkNET {
         return false;
     }
 
-    void PluginManager::UnloadPlugins() {
+    bool PluginManager::CheckAssemblyCanUnload(System::Reflection::Assembly^ assembly, System::String^% reason) {
+        reason = nullptr;
+        if (assembly == nullptr) {
+            return true;
+        }
+
+        bool can_unload = true;
+        array<Type^>^ types = nullptr;
+
+        try {
+            types = assembly->GetTypes();
+        } catch (System::Exception^ e) {
+            reason = "GetTypes failed: " + e->Message;
+            return false;
+        } catch (const std::exception& e) {
+            reason = "GetTypes failed: " + gcnew System::String(e.what());
+            return false;
+        } catch (...) {
+            reason = "GetTypes failed: unknown exception";
+            return false;
+        }
+
+        for each (Type^ type in types) {
+            array<MethodInfo^>^ methods = nullptr;
+            System::String^ type_name = "<unknown type>";
+            if (type != nullptr && type->FullName != nullptr) {
+                type_name = type->FullName;
+            }
+
+            try {
+                methods = type->GetMethods(BindingFlags::Static | BindingFlags::Public);
+            } catch (System::Exception^ e) {
+                if (reason == nullptr) {
+                    reason = "Reflection failed for " + type_name + ": " + e->Message;
+                }
+                can_unload = false;
+                continue;
+            } catch (const std::exception& e) {
+                if (reason == nullptr) {
+                    reason = "Reflection failed for " + type_name + ": " + gcnew System::String(e.what());
+                }
+                can_unload = false;
+                continue;
+            } catch (...) {
+                if (reason == nullptr) {
+                    reason = "Reflection failed for " + type_name + ": unknown exception";
+                }
+                can_unload = false;
+                continue;
+            }
+
+            for each (MethodInfo^ method in methods) {
+                bool is_can_unload = false;
+                try {
+                    is_can_unload = method->Name == "CanUnload"
+                        && method->ReturnType == System::Boolean::typeid
+                        && method->GetParameters()->Length == 0;
+                } catch (System::Exception^ e) {
+                    if (reason == nullptr) {
+                        reason = "Reflection failed for " + type_name + ": " + e->Message;
+                    }
+                    can_unload = false;
+                    continue;
+                } catch (const std::exception& e) {
+                    if (reason == nullptr) {
+                        reason = "Reflection failed for " + type_name + ": " + gcnew System::String(e.what());
+                    }
+                    can_unload = false;
+                    continue;
+                } catch (...) {
+                    if (reason == nullptr) {
+                        reason = "Reflection failed for " + type_name + ": unknown exception";
+                    }
+                    can_unload = false;
+                    continue;
+                }
+
+                if (!is_can_unload) {
+                    continue;
+                }
+
+                try {
+                    auto result = method->Invoke(nullptr, nullptr);
+                    if (result == nullptr || !safe_cast<bool>(result)) {
+                        if (reason == nullptr) {
+                            reason = "CanUnload returned false in " + type_name;
+                        }
+                        can_unload = false;
+                    }
+                } catch (System::Exception^ e) {
+                    if (reason == nullptr) {
+                        reason = "CanUnload threw in " + type_name + ": " + e->Message;
+                    }
+                    can_unload = false;
+                } catch (const std::exception& e) {
+                    if (reason == nullptr) {
+                        reason = "CanUnload threw in " + type_name + ": " + gcnew System::String(e.what());
+                    }
+                    can_unload = false;
+                } catch (...) {
+                    if (reason == nullptr) {
+                        reason = "CanUnload threw in " + type_name + ": unknown exception";
+                    }
+                    can_unload = false;
+                }
+            }
+        }
+
+        return can_unload;
+    }
+
+    bool PluginManager::CanUnloadPlugin(PluginManager::PluginState^ state) {
+        if (state == nullptr || state->assembly == nullptr) {
+            return true;
+        }
+
+        System::String^ reason = nullptr;
+        bool can_unload = CheckAssemblyCanUnload(state->assembly, reason);
+        if (!can_unload) {
+            if (reason != nullptr) {
+                REFrameworkNET::API::LogError("CanUnload precheck failed for " + state->script_path + ": " + reason);
+            } else {
+                REFrameworkNET::API::LogError("CanUnload precheck failed for " + state->script_path);
+            }
+        }
+        return can_unload;
+    }
+
+    bool PluginManager::CanUnloadPlugins() {
+        if (PluginManager::s_plugin_states == nullptr || PluginManager::s_plugin_states->Count == 0) {
+            return true;
+        }
+
+        bool can_unload = true;
+        for each (PluginState^ state in PluginManager::s_plugin_states) {
+            try {
+                if (!CanUnloadPlugin(state)) {
+                    can_unload = false;
+                }
+            } catch (System::Exception^ e) {
+                REFrameworkNET::API::LogError("CanUnload precheck failed for a plugin: " + e->Message);
+                can_unload = false;
+            } catch (const std::exception& e) {
+                REFrameworkNET::API::LogError("CanUnload precheck failed for a plugin: " + gcnew System::String(e.what()));
+                can_unload = false;
+            } catch (...) {
+                REFrameworkNET::API::LogError("CanUnload precheck failed for a plugin: unknown exception");
+                can_unload = false;
+            }
+        }
+
+        return can_unload;
+    }
+
+    [System::Runtime::CompilerServices::MethodImpl(System::Runtime::CompilerServices::MethodImplOptions::NoInlining)]
+    bool PluginManager::InvokePluginExitPoints(PluginManager::PluginState^ state) {
+        if (state == nullptr || state->assembly == nullptr) {
+            return true;
+        }
+
+        bool exit_points_succeeded = true;
+        array<Type^>^ types = nullptr;
+        try {
+            types = state->assembly->GetTypes();
+        } catch (System::Exception^ e) {
+            REFrameworkNET::API::LogError("Failed to reflect PluginExitPoint methods in " + state->script_path + ": " + e->Message);
+            return false;
+        } catch (const std::exception& e) {
+            REFrameworkNET::API::LogError("Failed to reflect PluginExitPoint methods in " + state->script_path + ": " + gcnew System::String(e.what()));
+            return false;
+        } catch (...) {
+            REFrameworkNET::API::LogError("Failed to reflect PluginExitPoint methods in " + state->script_path + ": unknown exception");
+            return false;
+        }
+
+        for each (Type^ type in types) {
+            array<MethodInfo^>^ methods = nullptr;
+            try {
+                methods = type->GetMethods(BindingFlags::Static | BindingFlags::Public | BindingFlags::NonPublic);
+            } catch (System::Exception^ e) {
+                REFrameworkNET::API::LogError("Failed to reflect PluginExitPoint methods in " + type->FullName + ": " + e->Message);
+                exit_points_succeeded = false;
+                continue;
+            } catch (const std::exception& e) {
+                REFrameworkNET::API::LogError("Failed to reflect PluginExitPoint methods in " + type->FullName + ": " + gcnew System::String(e.what()));
+                exit_points_succeeded = false;
+                continue;
+            } catch (...) {
+                REFrameworkNET::API::LogError("Failed to reflect PluginExitPoint methods in " + type->FullName + ": unknown exception");
+                exit_points_succeeded = false;
+                continue;
+            }
+
+            for each (MethodInfo^ method in methods) {
+                try {
+                    auto attributes = method->GetCustomAttributes(REFrameworkNET::Attributes::PluginExitPoint::typeid, true);
+                    if (attributes->Length == 0) {
+                        continue;
+                    }
+
+                    REFrameworkNET::API::LogInfo("Unloading plugin by calling " + method->Name + " in " + type->FullName);
+                    method->Invoke(nullptr, nullptr);
+                } catch (System::Exception^ e) {
+                    REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint in " + method->Name + " in " + type->FullName + ": " + e->Message);
+                    exit_points_succeeded = false;
+                } catch (const std::exception& e) {
+                    REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint in " + method->Name + " in " + type->FullName + ": " + gcnew System::String(e.what()));
+                    exit_points_succeeded = false;
+                } catch (...) {
+                    REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint in " + method->Name + " in " + type->FullName + ": unknown exception");
+                    exit_points_succeeded = false;
+                }
+            }
+        }
+
+        return exit_points_succeeded;
+    }
+
+    [System::Runtime::CompilerServices::MethodImpl(System::Runtime::CompilerServices::MethodImplOptions::NoInlining)]
+    bool PluginManager::UnloadPluginState(PluginManager::PluginState^ state) {
+        if (state == nullptr || state->assembly == nullptr) {
+            return state != nullptr;
+        }
+
+        REFrameworkNET::API::LogInfo("Attempting to initiate first phase unload of " + state->script_path);
+
+        // Keep reflection locals inside this no-inline helper. Once it returns,
+        // the caller does not retain a Type/MethodInfo/Assembly reference while
+        // it asks the load context to become collectible.
+        if (!InvokePluginExitPoints(state)) {
+            REFrameworkNET::API::LogError("Stopping unload because PluginExitPoint cleanup failed for " + state->script_path);
+            return false;
+        }
+
+        state->Unload();
+        return true;
+    }
+
+    bool PluginManager::UnloadPlugins() {
         if (PluginManager::s_plugin_states == nullptr || PluginManager::s_plugin_states->Count == 0) {
             REFrameworkNET::API::LogInfo("No plugins to unload");
-			return;
+			return true;
 		}
 
+        // Every plugin gets a chance to report whether it has finished releasing
+        // managed-only state. Do this before invoking any exit point or unloading
+        // any load context so a rejected reload leaves the complete plugin set intact.
+        if (!CanUnloadPlugins()) {
+            REFrameworkNET::API::LogError("Plugin unload canceled; one or more plugins are not ready");
+            return false;
+        }
+
         REFrameworkNET::API::LogInfo("Unloading dynamic assemblies...");
+        bool unload_succeeded = true;
 
         //for each (System::Reflection::Assembly ^ assem in PluginManager::s_dynamic_assemblies) {
         for each (PluginState^ state in PluginManager::s_plugin_states) {
             try {
-                auto assem = state->assembly;
-                if (assem == nullptr) {
-                    continue;
+                if (!UnloadPluginState(state)) {
+                    unload_succeeded = false;
+                    break;
                 }
-
-                auto path = state->script_path;
-                REFrameworkNET::API::LogInfo("Attempting to initiate first phase unload of " + state->script_path);
-
-				// Look for the PluginExitPoint attribute in the assembly
-                for each (Type ^ t in assem->GetTypes()) {
-                    auto methods = t->GetMethods(System::Reflection::BindingFlags::Static | System::Reflection::BindingFlags::Public | System::Reflection::BindingFlags::NonPublic);
-
-                    for each (System::Reflection::MethodInfo^ method in methods) {
-                        array<Object^>^ attributes = method->GetCustomAttributes(REFrameworkNET::Attributes::PluginExitPoint::typeid, true);
-
-                        if (attributes->Length > 0) {
-                            REFrameworkNET::API::LogInfo("Unloading plugin by calling " + method->Name + " in " + t->FullName);
-                            method->Invoke(nullptr, nullptr);
-                        }
-                    }
-				}
-
-                state->Unload();
             }
             catch (System::Exception^ e) {
 				REFrameworkNET::API::LogError("Failed to unload plugin: " + e->Message);
+                unload_succeeded = false;
+                break;
             }
             catch (const std::exception& e) {
 				REFrameworkNET::API::LogError("Failed to unload plugin: " + gcnew System::String(e.what()));
+                unload_succeeded = false;
+                break;
             }
             catch (...) {
 				REFrameworkNET::API::LogError("Unknown exception caught while unloading plugin");
+				unload_succeeded = false;
+				break;
 			}
 		}
 
@@ -797,13 +1033,23 @@ namespace REFrameworkNET {
             }
         }
 
-        if (!all_collected_final) {
+        if (!unload_succeeded) {
+            REFrameworkNET::API::LogError("Plugin unload stopped before all plugins completed cleanup");
+        } else if (!all_collected_final) {
             REFrameworkNET::API::LogError("Failed to unload all plugins");
         } else {
             REFrameworkNET::API::LogInfo("Successfully unloaded all plugins");
         }
 
-        s_plugin_states->Clear();
+        if (unload_succeeded && all_collected_final) {
+            s_plugin_states->Clear();
+        } else {
+            // Keep failed/alive states available for diagnostics and prevent a
+            // subsequent reload from replacing a load context we could not
+            // prove was released.
+            REFrameworkNET::API::LogError("Keeping plugin states because plugin unload did not complete successfully");
+        }
+        return unload_succeeded && all_collected_final;
     }
 
     void PluginManager::ImGuiCallback(::REFImGuiFrameCbData* data) {
@@ -916,6 +1162,18 @@ namespace REFrameworkNET {
     }
 
     bool PluginManager::PluginState::SynchronousUnload() {
+        if (!PluginManager::CanUnloadPlugin(this)) {
+            REFrameworkNET::API::LogError("Unload canceled for " + script_path + "; plugin is not ready");
+            return false;
+        }
+
+        // Keep the single-plugin path consistent with global unload: exit points
+        // release rooted delegates and other managed subscriptions before the
+        // load context is asked to unload.
+        if (!PluginManager::InvokePluginExitPoints(this)) {
+            REFrameworkNET::API::LogError("Unload canceled for " + script_path + "; PluginExitPoint cleanup failed");
+            return false;
+        }
         Unload();
 
         for (int i = 0; i < 10; ++i) {

@@ -833,9 +833,8 @@ void ObjectExplorer::on_frame() {
 
         if (ImGui::Begin(REF_TR("Hooked methods"), &open)) {
             display_hooks();
-
-            ImGui::End();
         }
+        ImGui::End();
 
         ImGui::PopFont();
 
