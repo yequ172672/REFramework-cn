@@ -61,6 +61,32 @@ public:
         }
     };
 
+    // since 1.17: an engine managed frame around a unit of work on a plugin's own thread, for as long as the scope
+    // lives (begin_managed_frame / end_managed_frame in API.h). Construct and destroy it on the same thread.
+    struct ManagedFrame {
+        ManagedFrame()
+            : m_context{API::s_instance->get_vm_context()}
+        {
+            m_opened = m_context->begin_managed_frame();
+        }
+
+        virtual ~ManagedFrame() {
+            m_context->end_managed_frame();
+        }
+
+        ManagedFrame(const ManagedFrame&) = delete;
+        ManagedFrame& operator=(const ManagedFrame&) = delete;
+
+        // false where the frame is not available in this game (REFramework logs why) or the game shuts down.
+        bool opened() const {
+            return m_opened;
+        }
+
+    private:
+        API::VMContext* m_context{};
+        bool m_opened{};
+    };
+
 public:
     // ALWAYS call initialize first in reframework_plugin_initialize
     static auto& initialize(const REFrameworkPluginInitializeParam* param) {
@@ -717,6 +743,21 @@ public:
             return params;
         }
 
+        // One per parameter: 0 = by value, 1 = pointer, 2 = by reference (out/ref).
+        std::vector<uint8_t> get_param_modifiers() const {
+            static const auto fn = API::s_instance->sdk()->method->get_param_modifiers;
+
+            std::vector<uint8_t> modifiers(get_num_params());
+            unsigned int count{};
+
+            if (modifiers.empty() || fn(*this, modifiers.data(), (unsigned int)modifiers.size(), &count) != REFRAMEWORK_ERROR_NONE) {
+                return {};
+            }
+
+            modifiers.resize(count);
+            return modifiers;
+        }
+
         uint32_t get_index() const {
             static const auto fn = API::s_instance->sdk()->method->get_index;
             return fn(*this);
@@ -855,7 +896,7 @@ public:
             return fn(*this);
         }
 
-        uint32_t get_ref_count() const {
+        int32_t get_ref_count() const {
             static const auto fn = API::s_instance->sdk()->managed_object->get_ref_count;
             return fn(*this);
         }
@@ -1047,6 +1088,20 @@ public:
         void cleanup_after_exception(int32_t old_ref_count) {
             static const auto fn = API::s_instance->sdk()->vm_context->cleanup_after_exception;
             fn(*this, old_ref_count);
+        }
+
+        // since 1.17: an engine managed frame on this thread (see begin_managed_frame in API.h; the ManagedFrame scope
+        // does both). Call on the calling thread's own context. true: a frame was opened.
+        bool begin_managed_frame() {
+            static const auto fn = API::s_instance->sdk()->vm_context->begin_managed_frame;
+            return fn(*this) == REFRAMEWORK_ERROR_NONE;
+        }
+
+        // Ends the frame of this thread's latest begin_managed_frame. false: no begin was left to end, or this is another
+        // thread's context (the C function's result tells which).
+        bool end_managed_frame() {
+            static const auto fn = API::s_instance->sdk()->vm_context->end_managed_frame;
+            return fn(*this) == REFRAMEWORK_ERROR_NONE;
         }
     };
 

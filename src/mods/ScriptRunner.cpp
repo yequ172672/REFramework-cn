@@ -161,10 +161,10 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
     re["on_frame"] = [this](sol::function fn) { m_on_frame_fns.add(fn); };
     re["on_script_reset"] = [this](sol::function fn) { m_on_script_reset_fns.add(fn); };
     re["on_config_save"] = [this](sol::function fn) { m_on_config_save_fns.add(fn); };
-    re.new_enum("CallbackNextAction",
-        "CONTINUE", ReCallbackNextAction::CONTINUE,
-        "STOP", ReCallbackNextAction::STOP
-    );
+    re.new_enum<ReCallbackNextAction>("CallbackNextAction", {
+        {"CONTINUE", ReCallbackNextAction::CONTINUE},
+        {"STOP", ReCallbackNextAction::STOP}
+    });
     m_lua["re"] = re;
 
     auto thread = m_lua.create_table();
@@ -205,7 +205,11 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
         "normalized", [](Vector2f& v) { return glm::normalize(v); },
         sol::meta_function::addition, [](Vector2f& lhs, Vector2f& rhs) { return lhs + rhs; },
         sol::meta_function::subtraction, [](Vector2f& lhs, Vector2f& rhs) { return lhs - rhs; },
-        sol::meta_function::multiplication, [](Vector2f& lhs, float scalar) { return lhs * scalar; },
+        // __mul also fires for scalar * vector, with the operands swapped; a single (vector, float) signature bound
+        // the number as the vector (crash inside the binding) and a vector as the scalar (0).
+        sol::meta_function::multiplication, sol::overload(
+            [](Vector2f& lhs, float scalar) { return lhs * scalar; },
+            [](float scalar, Vector2f& rhs) { return rhs * scalar; }),
         "to_vec3", [](Vector2f& v) { return Vector3f{v.x, v.y, 0.0f}; },
         "to_vec4", [](Vector2f& v) { return Vector4f{v.x, v.y, 0.0f, 0.0f}; });
 
@@ -226,7 +230,9 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
         "lerp", [](Vector3f& v1, Vector3f& v2, float t) { return glm::lerp(v1, v2, t); },
         sol::meta_function::addition, [](Vector3f& lhs, Vector3f& rhs) { return lhs + rhs; },
         sol::meta_function::subtraction, [](Vector3f& lhs, Vector3f& rhs) { return lhs - rhs; },
-        sol::meta_function::multiplication, [](Vector3f& lhs, float scalar) { return lhs * scalar; },
+        sol::meta_function::multiplication, sol::overload(
+            [](Vector3f& lhs, float scalar) { return lhs * scalar; },
+            [](float scalar, Vector3f& rhs) { return rhs * scalar; }),
         "to_vec2", [](Vector3f& v) { return Vector2f{v.x, v.y}; },
         "to_vec4", [](Vector3f& v) { return Vector4f{v.x, v.y, v.z, 0.0f}; },
         "to_mat", [](Vector3f& v) { return glm::rowMajor4(glm::lookAtLH(Vector3f{0.0f, 0.0f, 0.0f}, v, Vector3f{0.0f, 1.0f, 0.0f})); },
@@ -254,7 +260,9 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
         "lerp", [](Vector4f& v1, Vector4f& v2, float t) { return glm::lerp(v1, v2, t); },
         sol::meta_function::addition, [](Vector4f& lhs, Vector4f& rhs) { return lhs + rhs; },
         sol::meta_function::subtraction, [](Vector4f& lhs, Vector4f& rhs) { return lhs - rhs; },
-        sol::meta_function::multiplication, [](Vector4f& lhs, float scalar) { return lhs * scalar; },
+        sol::meta_function::multiplication, sol::overload(
+            [](Vector4f& lhs, float scalar) { return lhs * scalar; },
+            [](float scalar, Vector4f& rhs) { return rhs * scalar; }),
         "to_vec2", [](Vector4f& v) { return Vector2f{v.x, v.y}; },
         "to_vec3", [](Vector4f& v) { return Vector3f{v.x, v.y, v.z}; },
         "to_mat", [](Vector4f& v) { return glm::rowMajor4(glm::lookAtLH(Vector3f{0.0f, 0.0f, 0.0f}, Vector3f{v.x, v.y, v.z}, Vector3f{0.0f, 1.0f, 0.0f})); },
@@ -298,13 +306,17 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
 
             const auto index = index_obj.as<int>();
 
-            if (index >= 4) {
+            if (index < 0 || index >= 4) {
                 return sol::make_object(s, sol::lua_nil);
             }
 
             return sol::make_object(s, &lhs[index]);
         },
         sol::meta_function::new_index, [](Matrix4x4f& lhs, int index, Vector4f& rhs) {
+            if (index < 0 || index >= 4) {
+                throw sol::error("Matrix4x4f index out of range (0-3)");
+            }
+
             lhs[index] = rhs;
         }
     );
@@ -346,13 +358,17 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
 
             const auto index = index_obj.as<int>();
 
-            if (index >= 4) {
+            if (index < 0 || index >= 4) {
                 return sol::make_object(s, sol::lua_nil);
             }
 
             return sol::make_object(s, lhs[index]);
         },
         sol::meta_function::new_index, [](glm::quat& lhs, int index, float rhs) {
+            if (index < 0 || index >= 4) {
+                throw sol::error("Quaternion index out of range (0-3)");
+            }
+
             lhs[index] = rhs;
         }
     );
@@ -420,10 +436,29 @@ ScriptState::~ScriptState() {
         std::erase_if(s_delegates, [](auto& pair) { return pair.second->owner.expired(); });
     }
 
-    std::scoped_lock _{m_execution_mutex};
-    for (auto&& [fn, hook_ids] : m_hooks) {
-        for (auto&& id : hook_ids) {
-            g_hookman.remove(fn, id);
+    // remove() waits for in-flight callbacks, and our callbacks wait for m_execution_mutex, so don't hold it
+    // while removing. Drop the Lua references under the lock instead: callbacks that get the lock afterwards
+    // see `released` and return without touching Lua, and remove() then only destroys empty holders.
+    decltype(m_hooks) hooks{};
+
+    {
+        std::scoped_lock _{m_execution_mutex};
+
+        for (auto&& [fn, installed] : m_hooks) {
+            for (auto&& hook : installed) {
+                hook.callbacks->pre_cb = sol::protected_function{};
+                hook.callbacks->post_cb = sol::protected_function{};
+                hook.callbacks->released = true;
+            }
+        }
+
+        hooks = std::move(m_hooks);
+    }
+
+    // Once every remove() returns, none of this state's callbacks can be running or start again.
+    for (auto&& [fn, installed] : hooks) {
+        for (auto&& hook : installed) {
+            g_hookman.remove(fn, hook.id);
         }
     }
 }
@@ -548,6 +583,9 @@ void ScriptState::on_update_transform(RETransform* transform) {
         }
         if (m_on_update_transform_fns.find(transform) != m_on_update_transform_fns.end()) {
             std::scoped_lock _{m_execution_mutex};
+            // Transform updates run on the engine's worker threads, outside its update scopes; as in
+            // on_pre_application_entry, the callback runs inside an engine frame (#1910).
+            sdk::VMContext::ScopedManagedFrame managed_frame{};
             handle_protected_result(m_on_update_transform_fns[transform](transform));
         }
     } catch (const std::exception& e) {
@@ -567,6 +605,10 @@ void ScriptState::on_pre_application_entry(size_t hash) {
 
         if (range.first != range.second) {
             std::scoped_lock _{ m_execution_mutex };
+            // Application entries run on the game thread outside the engine's update scopes. The callbacks run inside
+            // an engine frame, as engine callbacks do, so the engine defers last releases to the frame's end instead of
+            // destroying objects (and their local pages) at once (#1910).
+            sdk::VMContext::ScopedManagedFrame managed_frame{};
 
             // Collect callbacks that requested to be removed so we can erase them after iterating.
             std::vector<sol::protected_function> to_remove{};
@@ -603,6 +645,8 @@ void ScriptState::on_application_entry(size_t hash) {
 
             if (range.first != range.second) {
                 std::scoped_lock _{ m_execution_mutex };
+                // As in on_pre_application_entry (#1910).
+                sdk::VMContext::ScopedManagedFrame managed_frame{};
 
                 // Collect callbacks that requested to be removed so we can erase them after iterating.
                 std::vector<sol::protected_function> to_remove{};
@@ -662,6 +706,12 @@ void ScriptState::on_application_entry(size_t hash) {
                 break;
         };
     }
+
+    // After the GC step, so wrappers it freed are found in this frame's scan.
+    if (hash == "EndRendering"_fnv) {
+        std::scoped_lock _{ m_execution_mutex };
+        bindings::scan_wrapper_references(m_lua);
+    }
 }
 
 bool ScriptState::on_pre_gui_draw_element(REComponent* gui_element, void* context) {
@@ -671,6 +721,15 @@ bool ScriptState::on_pre_gui_draw_element(REComponent* gui_element, void* contex
         std::scoped_lock _{ m_execution_mutex };
 
         auto guard = m_pre_gui_draw_element_fns.acquire_iteration();
+        // GUI elements are drawn on the game thread and the engine's worker threads, outside its update scopes; as in
+        // on_pre_application_entry, the callbacks run inside an engine frame (#1910). Only when there are callbacks:
+        // this runs for every element.
+        std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+        if (!m_pre_gui_draw_element_fns.empty()) {
+            managed_frame.emplace();
+        }
+
         for (auto& fn : m_pre_gui_draw_element_fns.get()) {
             if (auto result = handle_protected_result(fn(gui_element, context)); result.valid()) {
                 auto result_obj = result.get<sol::object>();
@@ -698,6 +757,13 @@ void ScriptState::on_gui_draw_element(REComponent* gui_element, void* context) {
         std::scoped_lock _{ m_execution_mutex };
 
         auto guard = m_gui_draw_element_fns.acquire_iteration();
+        // As in on_pre_gui_draw_element (#1910).
+        std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+        if (!m_gui_draw_element_fns.empty()) {
+            managed_frame.emplace();
+        }
+
         for (auto& fn : m_gui_draw_element_fns.get()) {
             auto result = handle_protected_result(fn(gui_element, context));
 
@@ -773,21 +839,27 @@ void ScriptState::install_hooks() {
     for (; !m_hooks_to_add.empty(); m_hooks_to_add.pop_front()) {
         auto hookdef = m_hooks_to_add.front();
         auto fn = hookdef.fn;
-        auto pre_cb = hookdef.pre_cb;
-        auto post_cb = hookdef.post_cb;
+        auto callbacks = std::make_shared<HookCallbacks>(HookCallbacks{hookdef.pre_cb, hookdef.post_cb});
         auto ignore_jmp_object = hookdef.ignore_jmp_obj;
         const auto hookman_data = HookManager::EitherOr{hookdef.obj, hookdef.fn, ignore_jmp_object.is<bool>() ? ignore_jmp_object.as<bool>() : false};
         auto id = g_hookman.add_either_or(
             hookman_data,
-            [pre_cb, state = this](auto& args, auto& arg_tys, uintptr_t ret_addr) -> HookManager::PreHookResult {
+            [callbacks, state = this](auto& args, auto& arg_tys, uintptr_t ret_addr) -> HookManager::PreHookResult {
                 using PreHookResult = HookManager::PreHookResult;
 
                 auto _ = state->scoped_lock();
                 auto result = PreHookResult::CALL_ORIGINAL;
 
+                // The state is being destroyed; its Lua references are gone.
+                if (callbacks->released) {
+                    return result;
+                }
+
                 if (ScriptRunner::get()->is_online_match()) {
                     return result;
                 }
+
+                auto& pre_cb = callbacks->pre_cb;
 
                 try {
                     state->push_hook_storage(std::hash<std::thread::id>{}(std::this_thread::get_id()));
@@ -830,8 +902,13 @@ void ScriptState::install_hooks() {
 
                 return result;
             },
-            [post_cb, state = this](auto& ret_val, auto* ret_ty, uintptr_t ret_addr) {
+            [callbacks, state = this](auto& ret_val, auto* ret_ty, uintptr_t ret_addr) {
                 auto _ = state->scoped_lock();
+
+                // The state is being destroyed; its Lua references are gone.
+                if (callbacks->released) {
+                    return;
+                }
                 
                 if (ScriptRunner::get()->is_online_match()) {
                     return;
@@ -839,6 +916,8 @@ void ScriptState::install_hooks() {
 
                 const auto thash = std::hash<std::thread::id>{}(std::this_thread::get_id());
                 utility::ScopeGuard sg{[state, thash] { state->pop_hook_storage(thash); }};
+
+                auto& post_cb = callbacks->post_cb;
 
                 try {
                     state->m_current_hook_storage = state->get_hook_storage_internal(thash);
@@ -861,7 +940,7 @@ void ScriptState::install_hooks() {
                 }
             }
         );
-        m_hooks[fn].emplace_back(id);
+        m_hooks[fn].push_back({id, std::move(callbacks)});
     }
 }
 
@@ -1450,6 +1529,9 @@ void ScriptRunner::reset_scripts() {
     m_main_state.reset();
     m_states.clear();
 
+    // Queued states were destroyed above; their stale pointers could match new states reusing the address.
+    m_states_to_delete.clear();
+
     m_has_any_transform_updates = false;
 
     //creating the main lua state
@@ -1485,12 +1567,21 @@ void ScriptRunner::reset_scripts() {
     package_path = package_path + ";" + autorun_path.string() + "/?/init.lua";
     package_path = package_path + ";" + autorun_path.string() + "/?.dll";
 
-    m_main_state->lua()["package"]["path"] = package_path;
+    m_main_state->lua().registry()["package_path"] = package_path;
 
     for (auto&& entry : std::filesystem::directory_iterator{autorun_path}) {
         auto&& path = entry.path();
 
         if (path.has_extension() && path.extension() == ".lua") {
+            // Scripts are run and listed by their ANSI code page names; path::string() throws for a name that has no
+            // mapping there, which crashed the game here (#1916). Such a script can't be loaded: skip it.
+            try {
+                (void)path.string();
+            } catch (const std::system_error&) {
+                spdlog::error("[ScriptRunner] Skipping {}: its name has characters the ANSI code page can't represent", utility::narrow(path.wstring()));
+                continue;
+            }
+
             if (!m_loaded_scripts_map.contains(path.filename().string())) {
                 m_loaded_scripts_map.emplace(path.filename().string(), true);
             }

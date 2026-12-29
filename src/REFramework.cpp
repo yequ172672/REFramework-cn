@@ -259,8 +259,29 @@ try {
 
 REFramework::REFramework(HMODULE reframework_module)
     : m_game_module{GetModuleHandle(0)}
-    , m_logger{spdlog::basic_logger_mt("REFramework", (get_persistent_dir("re2_framework_log.txt")).string(), true)}
     {
+
+    // Preserve the previous session's log instead of overwriting it, so it can still be
+    // inspected after a crash or a restart (re2_framework_log.txt -> re2_framework_log.prev.txt).
+    const auto log_path = get_persistent_dir("re2_framework_log.txt");
+    bool log_rotated = false;
+    std::string log_prev_path;
+
+    {
+        std::error_code ec;
+
+        if (std::filesystem::exists(log_path, ec)) {
+            auto prev = log_path.parent_path() / (log_path.stem().string() + ".prev" + log_path.extension().string());
+
+            std::filesystem::remove(prev, ec);
+            std::filesystem::rename(log_path, prev, ec);
+
+            log_rotated = !ec;
+            log_prev_path = prev.string();
+        }
+    }
+
+    m_logger = spdlog::basic_logger_mt("REFramework", log_path.string(), true);
 
     s_reframework_module = reframework_module;
     m_dist_sink = std::make_shared<spdlog::sinks::dist_sink_mt>();
@@ -272,6 +293,10 @@ REFramework::REFramework(HMODULE reframework_module)
 
     spdlog::set_default_logger(m_logger);
     spdlog::flush_on(spdlog::level::info);
+
+    if (log_rotated) {
+        spdlog::info("Previous log preserved as {}", log_prev_path);
+    }
 
     if (s_fallback_appdata) {
         spdlog::warn("Failed to write to current directory, falling back to appdata folder");
@@ -496,12 +521,6 @@ REFramework::REFramework(HMODULE reframework_module)
         yequ::overlay::initialize(fs::path(*executable).parent_path());
     }
 
-    LooseTextureLoader::get().early_initialize();
-
-    if (gi.tdb_ver() >= 81) {
-        FaultyFileDetector::early_init();
-    }
-
     if (gi.is_re8()) {
         auto startup_lookup_thread = std::make_unique<std::thread>([this]() {
             // Fixes a crash on some machines when starting the game
@@ -533,6 +552,16 @@ REFramework::REFramework(HMODULE reframework_module)
 
     if (gi.is_reengine_at()) {
         utility::ThreadSuspender suspender{};
+        IntegrityCheckBypass::PristineSyscalls pristine_syscalls{};
+
+        // Inside the frozen region, so that these hooks and the pak hooks below are in place before the game
+        // mounts its paks. Before it, their scans took long enough for the game to mount first on some setups.
+        LooseTextureLoader::get().early_initialize();
+
+        if (gi.tdb_ver() >= 81) {
+            FaultyFileDetector::early_init();
+        }
+
         IntegrityCheckBypass::ignore_application_entries();
 
         if (gi.is_re8() || gi.is_re4() || gi.is_sf6()) {
@@ -558,6 +587,17 @@ REFramework::REFramework(HMODULE reframework_module)
 
         // Seen in SF6
         IntegrityCheckBypass::remove_stack_destroyer();
+
+        // The engine functions REFramework's managed frame needs (#1910) are found by static analysis and emulation of
+        // the game's code, up to 2 s: done here, while the game is frozen, where the VM already exists. Otherwise the
+        // game data thread does it on first use, while the game runs.
+        try {
+            spdlog::info("[REFramework] Managed frame functions resolved while the game is frozen: {}", sdk::VMContext::resolve_while_frozen());
+        } catch (...) {
+            spdlog::error("[REFramework] Resolving the managed frame functions while the game is frozen threw");
+        }
+
+        pristine_syscalls.restore();
         suspender.resume();
     }
 
@@ -855,6 +895,10 @@ REFramework::~REFramework() {
 
     if (m_initialized) {
         wardrobe_icons::reset_atlas();
+        // Destroy ImNodes contexts created during initialization (both D3D11 and
+        // D3D12 backends call ImNodes::CreateContext; a single DestroyContext is
+        // sufficient as ImNodes keeps one global context).
+        ImNodes::DestroyContext();
         ImGui::DestroyContext();
     }
 }
@@ -875,6 +919,16 @@ void REFramework::run_imgui_frame(bool from_present) {
     
     ImGui_ImplWin32_NewFrame();
 
+    {
+    // The game thread at BeginRendering runs outside the engine's update scopes. Mods, scripts and plugins called below
+    // run inside an engine frame, as engine callbacks do, so the engine defers last releases to the frame's end
+    // instead of destroying objects (and their local pages) at once (#1910).
+    std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+    if (is_init_ok && !from_present) {
+        managed_frame.emplace();
+    }
+
     // from_present is so we don't accidentally
     // run script/game code within the present thread.
     if (is_init_ok && !from_present) {
@@ -890,6 +944,7 @@ void REFramework::run_imgui_frame(bool from_present) {
 
     draw_ui();
     m_last_draw_ui = m_draw_ui;
+    }
 
     ensure_ui_layout_baseline();
     process_ui_layout_save(from_present);
@@ -1391,7 +1446,9 @@ bool REFramework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_pa
                 WM_CLOSE,
                 WM_DPICHANGED,
                 WM_SIZING,
-                WM_MOUSEACTIVATE
+                WM_MOUSEACTIVATE,
+                // Not input for the UI. The game refuses SC_MONITORPOWER; DefWindowProc would turn the display off.
+                WM_SYSCOMMAND
             };
 
             if (!forcefully_allowed_messages.contains(message)) {
@@ -1696,6 +1753,17 @@ void REFramework::invalidate_device_objects() {
         ImGui_ImplDX11_InvalidateDeviceObjects();
     } else if (m_renderer_type == RendererType::D3D12) {
         ImGui_ImplDX12_InvalidateDeviceObjects();
+    }
+
+    // The backend just destroyed every texture (TexID cleared, status Destroyed), but this runs on the present thread
+    // after ImGui::Render() built the frame's draw data, which still references them. ImGui would only ask for them
+    // again at the next NewFrame, and the backend's texture catch-up skips Destroyed, so the frame was drawn with a null
+    // texture descriptor (D3D12 debug layer: INVALID_DESCRIPTOR_HANDLE in SetGraphicsRootDescriptorTable). Request them
+    // now, as ImGui's NewFrame does for textures a backend destroyed mid-run.
+    for (auto tex : ImGui::GetPlatformIO().Textures) {
+        if (tex->Status == ImTextureStatus_Destroyed && !tex->WantDestroyNextFrame) {
+            tex->SetStatus(ImTextureStatus_WantCreate);
+        }
     }
 
     m_wants_device_object_cleanup = false;
@@ -2072,7 +2140,7 @@ void REFramework::draw_about() {
 
         for (const auto& license : licenses) {
             if (ImGui::CollapsingHeader(license.name.c_str())) {
-                ImGui::TextWrapped(license.text.c_str());
+                ImGui::TextWrapped("%s", license.text.c_str());
             }
         }
 

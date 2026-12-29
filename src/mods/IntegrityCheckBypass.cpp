@@ -593,15 +593,51 @@ void IntegrityCheckBypass::nuke_heap_allocated_code(uintptr_t addr) {
     const auto start = (uintptr_t)mbi.BaseAddress;
     const auto end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
 
+    std::scoped_lock _{s_nuked_regions_mutex};
+
+    if (s_nuked_regions_restored) {
+        spdlog::info("[IntegrityCheckBypass]: Process is exiting, not nuking heap allocated code at 0x{:X}", start);
+        return;
+    }
+
     spdlog::info("[IntegrityCheckBypass]: Nuking heap allocated code at 0x{:X} - 0x{:X}", start, end);
 
+    // Keep the original bytes (once per region) so restore_nuked_heap_allocated_code can put them back at exit.
+    const auto already_nuked = std::any_of(s_nuked_regions.begin(), s_nuked_regions.end(), [start](const NukedRegion& r) { return r.start == start; });
+
+    if (!already_nuked) {
+        s_nuked_regions.push_back(NukedRegion{start, std::vector<uint8_t>((uint8_t*)start, (uint8_t*)end)});
+    }
+
     // Fix the protection of the memory region.
-    ProtectionOverride _{(void*)start, mbi.RegionSize, PAGE_EXECUTE_READWRITE};
+    ProtectionOverride po{(void*)start, mbi.RegionSize, PAGE_EXECUTE_READWRITE};
 
     // Replace every single byte with a RET (C3) instruction.
     std::memset((void*)start, 0xC3, mbi.RegionSize);
 
     spdlog::info("[IntegrityCheckBypass]: Nuked heap allocated code at 0x{:X}", start);
+}
+
+// The nuked region is not only code: in DD2 it is the .text section of the anti-tamper module that the game maps
+// by hand, and that module's atexit callback reads data from it. With the region full of C3 bytes the callback
+// dereferences 0xC3C3C3C3C3C3C3C3 and the game exits with an access violation (#1895). Called from the CRT exit hook,
+// before the atexit table runs; after this, the region is never nuked again.
+void IntegrityCheckBypass::restore_nuked_heap_allocated_code() {
+    std::scoped_lock _{s_nuked_regions_mutex};
+
+    if (s_nuked_regions_restored) {
+        return;
+    }
+
+    s_nuked_regions_restored = true;
+
+    for (const auto& region : s_nuked_regions) {
+        ProtectionOverride po{(void*)region.start, region.original.size(), PAGE_EXECUTE_READWRITE};
+        std::memcpy((void*)region.start, region.original.data(), region.original.size());
+        FlushInstructionCache(GetCurrentProcess(), (void*)region.start, region.original.size());
+
+        spdlog::info("[IntegrityCheckBypass]: Restored nuked heap allocated code at 0x{:X} ({} bytes)", region.start, region.original.size());
+    }
 }
 
 void IntegrityCheckBypass::anti_debug_watcher() try {
@@ -1273,9 +1309,14 @@ int IntegrityCheckBypass::scan_patch_files_count() {
     std::smatch match;
     int highest_patch_num = -1;
 
-    for (const auto& entry : std::filesystem::directory_iterator(exe_dir)) {
-        if (entry.is_regular_file()) {
-            const auto filename = entry.path().filename().string();
+    // The non-throwing overloads and a UTF-8 name: this runs on the startup thread, and an exception here ends the game
+    // (#1916). path::string() converts to the ANSI code page and throws for a name that has no mapping in it.
+    std::error_code ec{};
+    for (auto it = std::filesystem::directory_iterator(exe_dir, ec); !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entry_ec{};
+        if (entry.is_regular_file(entry_ec)) {
+            const auto filename = utility::narrow(entry.path().filename().wstring());
             if (std::regex_match(filename, match, pattern)) {
                 try {
                     const int patch_num = std::stoi(match[1].str());
@@ -1285,7 +1326,13 @@ int IntegrityCheckBypass::scan_patch_files_count() {
                     spdlog::warn("[IntegrityCheckBypass]: Failed to parse patch number from {}: {}", filename, e.what());
                 }
             }
+        } else if (entry_ec) {
+            spdlog::error("[IntegrityCheckBypass]: Skipping {}: {}", utility::narrow(entry.path().wstring()), entry_ec.message());
         }
+    }
+
+    if (ec) {
+        spdlog::error("[IntegrityCheckBypass]: Could not scan {}: {}", utility::narrow(exe_dir.wstring()), ec.message());
     }
 
     if (highest_patch_num >= 0) {
@@ -1547,8 +1594,16 @@ static void log_submit_descriptor_once(int64_t descriptor, uintptr_t first_entry
     }
 }
 
-static std::unordered_map<int64_t, uintptr_t>& get_submit_descriptor_original_func_ptrs() {
-    static std::unordered_map<int64_t, uintptr_t> original_func_ptrs{};
+// The function last seen in a job entry (+0x08), with the context (+0x10) and argument (+0x18) of the job it ran:
+// the engine reuses job entries for other jobs, and another job's function must not run with this job's data (#1902).
+struct SubmitDescriptorJob {
+    uintptr_t func_ptr{};
+    uintptr_t context{};
+    uintptr_t argument{};
+};
+
+static std::unordered_map<int64_t, SubmitDescriptorJob>& get_submit_descriptor_original_func_ptrs() {
+    static std::unordered_map<int64_t, SubmitDescriptorJob> original_func_ptrs{};
     return original_func_ptrs;
 }
 
@@ -1557,7 +1612,8 @@ static std::shared_mutex& get_submit_descriptor_original_func_ptrs_mutex() {
     return original_func_ptrs_mutex;
 }
 
-static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
+// 0 unless the entry last ran a function for this same job (context and argument).
+static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t context, uintptr_t argument) {
     if (descriptor == 0) {
         return 0;
     }
@@ -1566,8 +1622,8 @@ static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
         std::shared_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
         auto& original_func_ptrs = get_submit_descriptor_original_func_ptrs();
         auto it = original_func_ptrs.find(descriptor);
-        if (it != original_func_ptrs.end()) {
-            return it->second;
+        if (it != original_func_ptrs.end() && it->second.context == context && it->second.argument == argument) {
+            return it->second.func_ptr;
         }
     } catch (...) {
     }
@@ -1575,18 +1631,18 @@ static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
     return 0;
 }
 
-static void remember_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t func_ptr) {
+static void remember_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t func_ptr, uintptr_t context, uintptr_t argument) {
     if (descriptor == 0 || func_ptr == 0) {
         return;
     }
 
     try {
-        if (get_submit_descriptor_original_func_ptr(descriptor) == func_ptr) {
+        if (get_submit_descriptor_original_func_ptr(descriptor, context, argument) == func_ptr) {
             return; // Only incur cost of a shared mutex.
         }
 
         std::unique_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
-        get_submit_descriptor_original_func_ptrs()[descriptor] = func_ptr;
+        get_submit_descriptor_original_func_ptrs()[descriptor] = SubmitDescriptorJob{func_ptr, context, argument};
     } catch (...) {
     }
 }
@@ -1608,8 +1664,11 @@ uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t d
 
     if (first_entry) {
         __try {
+            const auto context = *reinterpret_cast<uintptr_t*>(first_entry + 0x10);
+            const auto argument = *reinterpret_cast<uintptr_t*>(first_entry + 0x18);
+
             if (func_ptr && *reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
-                const auto original_func_ptr = get_submit_descriptor_original_func_ptr(first_entry);
+                const auto original_func_ptr = get_submit_descriptor_original_func_ptr(first_entry, context, argument);
 
                 if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
                     *reinterpret_cast<uintptr_t*>(first_entry + 8) = original_func_ptr;
@@ -1624,7 +1683,7 @@ uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t d
             }
 
             if (func_ptr) {
-                remember_submit_descriptor_original_func_ptr(first_entry, func_ptr);
+                remember_submit_descriptor_original_func_ptr(first_entry, func_ptr, context, argument);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             SPDLOG_WARN("[IntegrityCheckBypass]: Exception caught while checking integrity job submission. Descriptor: 0x{:X}", descriptor);
@@ -1654,10 +1713,14 @@ void validate_job_func(SafetyHookContext& ctx) {
     }
 
     __try {
+        const auto entry = disasm_utils::get_register_value(ctx, reg);
+        const auto context = *(uintptr_t*)(entry + 0x10);
+        const auto argument = *(uintptr_t*)(entry + 0x18);
+
         // UD2
         if (*reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
-            // if we already have a cached original, restore it to prevent crashes.
-            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg));
+            // if we already have a cached original for this same job, restore it to prevent crashes.
+            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(entry, context, argument);
             if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
                 ctx.rax = original_func_ptr;
                 *(uintptr_t*)(disasm_utils::get_register_value(ctx, reg) + 8) = original_func_ptr; // restore the func ptr in the descriptor as well.
@@ -1668,7 +1731,7 @@ void validate_job_func(SafetyHookContext& ctx) {
             }
         } else {
             // also cache the original here for later.
-            remember_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg), func_ptr);
+            remember_submit_descriptor_original_func_ptr(entry, func_ptr, context, argument);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ctx.rax = reinterpret_cast<uintptr_t>(&noop_job);
@@ -2351,6 +2414,109 @@ void IntegrityCheckBypass::setup_pristine_syscall() {
     spdlog::info("[IntegrityCheckBypass]: Copied NtProtectVirtualMemory to 0x{:X}", (uintptr_t)s_pristine_protect_virtual_memory);
 }
 
+namespace {
+// The syscalls REFramework makes from the frozen startup region: file system access (the pak patch file scan), logging
+// (NtWriteFile) and memory queries (VirtualQuery, in kananlib's read checks during scans). Onimusha 2 hooks all of them.
+constexpr std::array<const char*, 15> s_frozen_syscall_names{
+    "NtCreateFile", "NtOpenFile", "NtClose", "NtQueryAttributesFile", "NtQueryFullAttributesFile", "NtQueryDirectoryFile",
+    "NtQueryDirectoryFileEx", "NtQueryInformationFile", "NtSetInformationFile", "NtQueryVolumeInformationFile",
+    "NtReadFile", "NtWriteFile", "NtFsControlFile", "NtDeviceIoControlFile", "NtQueryVirtualMemory",
+};
+
+// Only the first 8 bytes of a stub are swapped, with one atomic store, so threads the suspender didn't freeze (created
+// after its snapshot) never run a half-written stub. The 8 bytes after them must be unchanged, or the game's patch is
+// longer than the swap and the stub is left alone. Nothing assumes what a stub looks like (Wine generates its own).
+constexpr size_t RECORDED_SIZE = 2 * sizeof(uint64_t);
+
+struct PristineSyscall {
+    uint8_t* stub{nullptr};
+    std::array<uint8_t, RECORDED_SIZE> bytes{};
+    uint64_t game_bytes{};
+    bool misaligned{false};
+    bool swapped{false};
+};
+
+std::array<PristineSyscall, s_frozen_syscall_names.size()> s_pristine_syscalls{};
+}
+
+void IntegrityCheckBypass::record_pristine_syscalls() {
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+
+    if (ntdll == nullptr) {
+        return;
+    }
+
+    for (size_t i = 0; i < s_frozen_syscall_names.size(); ++i) {
+        // Not every ntdll exports all of them (Wine has no NtQueryDirectoryFileEx); missing ones are skipped.
+        const auto stub = (uint8_t*)GetProcAddress(ntdll, s_frozen_syscall_names[i]);
+
+        if (stub == nullptr) {
+            continue;
+        }
+
+        if (((uintptr_t)stub % sizeof(uint64_t)) != 0) {
+            s_pristine_syscalls[i].misaligned = true;
+            continue;
+        }
+
+        s_pristine_syscalls[i].stub = stub;
+        memcpy(s_pristine_syscalls[i].bytes.data(), stub, RECORDED_SIZE);
+    }
+}
+
+IntegrityCheckBypass::PristineSyscalls::PristineSyscalls() {
+    for (size_t i = 0; i < s_pristine_syscalls.size(); ++i) {
+        auto& syscall = s_pristine_syscalls[i];
+        const auto name = s_frozen_syscall_names[i];
+
+        if (syscall.misaligned) {
+            spdlog::warn("[IntegrityCheckBypass]: {} isn't 8-byte aligned, leaving it as it is while threads are frozen", name);
+            continue;
+        }
+
+        if (syscall.stub == nullptr) {
+            continue;
+        }
+
+        const auto current = *(volatile uint64_t*)syscall.stub;
+
+        if (current == *(const uint64_t*)syscall.bytes.data()) {
+            continue;
+        }
+
+        if (memcmp(syscall.stub + sizeof(uint64_t), syscall.bytes.data() + sizeof(uint64_t), sizeof(uint64_t)) != 0) {
+            spdlog::warn("[IntegrityCheckBypass]: {} is changed beyond its first 8 bytes, leaving it as it is while threads are frozen", name);
+            continue;
+        }
+
+        ProtectionOverride _{syscall.stub, sizeof(uint64_t), PAGE_EXECUTE_READWRITE};
+        InterlockedExchange64((volatile LONG64*)syscall.stub, *(const LONG64*)syscall.bytes.data());
+        syscall.game_bytes = current;
+        syscall.swapped = true;
+
+        spdlog::info("[IntegrityCheckBypass]: {} is hooked by the game, using its original bytes while threads are frozen", name);
+    }
+}
+
+void IntegrityCheckBypass::PristineSyscalls::restore() {
+    size_t restored = 0;
+
+    for (auto& syscall : s_pristine_syscalls) {
+        if (!syscall.swapped) {
+            continue;
+        }
+
+        ProtectionOverride _{syscall.stub, sizeof(uint64_t), PAGE_EXECUTE_READWRITE};
+        InterlockedExchange64((volatile LONG64*)syscall.stub, (LONG64)syscall.game_bytes);
+        syscall.swapped = false;
+        ++restored;
+    }
+
+    if (restored > 0) {
+        spdlog::info("[IntegrityCheckBypass]: Gave the game back its hooks on {} syscalls", restored);
+    }
+}
+
 // hahahah i hate this
 void IntegrityCheckBypass::fix_virtual_protect() try {
     spdlog::info("[IntegrityCheckBypass]: Fixing VirtualProtect...");
@@ -2561,6 +2727,38 @@ void* IntegrityCheckBypass::rtl_exit_user_process_hook(uint32_t code) {
     return nullptr;
 }
 
+void IntegrityCheckBypass::hook_crt_exit() {
+    spdlog::info("[IntegrityCheckBypass]: Hooking CRT exit...");
+
+    // The games use the shared UCRT; its exit() runs the atexit table before ExitProcess.
+    const auto ucrtbase = GetModuleHandleW(L"ucrtbase.dll");
+
+    if (ucrtbase == nullptr) {
+        spdlog::info("[IntegrityCheckBypass]: ucrtbase.dll is not loaded, not hooking exit");
+        return;
+    }
+
+    const auto crt_exit = GetProcAddress(ucrtbase, "exit");
+
+    if (crt_exit == nullptr) {
+        spdlog::error("[IntegrityCheckBypass]: Could not find ucrtbase!exit!");
+        return;
+    }
+
+    s_crt_exit_hook = std::make_unique<FunctionHookMinHook>(crt_exit, &crt_exit_hook);
+    if (!s_crt_exit_hook->create()) {
+        spdlog::error("[IntegrityCheckBypass]: Could not hook ucrtbase!exit!");
+        return;
+    }
+
+    spdlog::info("[IntegrityCheckBypass]: Hooked CRT exit!");
+}
+
+void IntegrityCheckBypass::crt_exit_hook(int code) {
+    restore_nuked_heap_allocated_code();
+    s_crt_exit_hook->get_original<decltype(crt_exit_hook)>()(code);
+}
+
 #pragma region Custom PAK directory loading
 
 #define ENABLE_PAK_DIRECTORY_LOAD (TDB_VER >= 81)
@@ -2712,13 +2910,25 @@ int IntegrityCheckBypass::cache_and_count_custom_pak_in_directory() {
     auto exe_dir = std::filesystem::path(*exe_path).parent_path();
     auto pak_dir_fs_path = exe_dir / CUSTOM_PAK_DIRECTORY_PATH;
 
-    if (std::filesystem::exists(pak_dir_fs_path)) {
-        // Existing unmanaged pak_mods remain compatible with the framework.
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(pak_dir_fs_path)) {
-            if (entry.is_regular_file() && entry.path().extension() == PAK_EXTENSION_NAME) {
+    if (!std::filesystem::exists(pak_dir_fs_path)) {
+        spdlog::warn("[IntegrityCheckBypass]: Custom pak directory does not exist at path: {}", utility::narrow(pak_dir_fs_path.wstring()));
+    } else {
+        // Iterate through the directory (recursively), and cache paths of all .pak files
+        // Non-throwing and UTF-8, like scan_patch_files_count: this runs from it, on the startup thread (#1916).
+        std::error_code ec{};
+        for (auto it = std::filesystem::recursive_directory_iterator(pak_dir_fs_path, ec); !ec && it != std::filesystem::recursive_directory_iterator{}; it.increment(ec)) {
+            const auto& entry = *it;
+            std::error_code entry_ec{};
+            if (entry.is_regular_file(entry_ec) && entry.path().extension() == PAK_EXTENSION_NAME) {
                 m_custom_pak_in_directory_paths.push_back(entry.path());
-                spdlog::info("[IntegrityCheckBypass]: Cached custom pak with name: {} at path: {}", entry.path().filename().string(), utility::narrow(entry.path().wstring()));
+                spdlog::info("[IntegrityCheckBypass]: Cached custom pak with name: {} at path: {}", utility::narrow(entry.path().filename().wstring()), utility::narrow(entry.path().wstring()));
+            } else if (entry_ec) {
+                spdlog::error("[IntegrityCheckBypass]: Skipping {}: {}", utility::narrow(entry.path().wstring()), entry_ec.message());
             }
+        }
+
+        if (ec) {
+            spdlog::error("[IntegrityCheckBypass]: Could not scan {}: {}", utility::narrow(pak_dir_fs_path.wstring()), ec.message());
         }
     }
 
